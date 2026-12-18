@@ -8,7 +8,9 @@ limit. Click for percentages and reset times.
   `Claude Code-credentials`. Read only; Claude Code renews the token.
 - Refresh: at launch, on changes under `~/.claude/projects` (at most once a minute), when
   the menu opens, on wake, and at each reset time.
-- `./build.sh` builds, installs `~/.local/bin/usage-ring`, and (re)starts the launchd
+- Notifies once per window as either limit reaches 25, 50, 75 and 90%. Allow notifications
+  when macOS asks; change them later in System Settings → Notifications → usage-ring.
+- `./build.sh` builds, installs `~/Applications/usage-ring.app`, and (re)starts the launchd
   agent `com.<user>.usage-ring`. Errors go to `~/Library/Logs/usage-ring.err`.
 
 ## Install
@@ -21,4 +23,4 @@ git clone https://github.com/3v4n-5/usage-ring && cd usage-ring && ./build.sh
 ```
 
 Quit from the menu to stop it. To remove it: `launchctl bootout gui/$(id -u)/com.$(id -un).usage-ring`,
-then delete the plist in `~/Library/LaunchAgents` and `~/.local/bin/usage-ring`.
+then delete the plist in `~/Library/LaunchAgents` and `~/Applications/usage-ring.app`.

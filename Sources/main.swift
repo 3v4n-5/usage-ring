@@ -6,9 +6,12 @@
 //
 // Refreshes on events, never on a timer loop: at launch, when Claude Code writes its
 // session files (~/.claude/projects), when the menu opens, on wake, and at each reset.
+//
+// Notifies once per window as either limit reaches 25, 50, 75 and 90%.
 
 import AppKit
 import CoreServices
+import UserNotifications
 
 // ---- data -------------------------------------------------------------------
 
@@ -136,6 +139,78 @@ final class Watcher {
     }
 }
 
+// ---- alerts --------------------------------------------------------------------
+
+/// The last threshold announced for one limit, and the window it belongs to.
+struct AlertState: Codable, Equatable {
+    var level: Int
+    var resetsAt: Date?
+
+    static let thresholds = [25, 50, 75, 90]
+
+    /// The state after seeing `limit`, and whether a new threshold was reached. A jump
+    /// over several thresholds is one alert.
+    func next(_ limit: Limit) -> (state: AlertState, alert: Bool) {
+        let reached = Self.thresholds.last { Double($0) <= limit.percent } ?? 0
+        // The same window's reset time varies by a second or so between responses.
+        let sameWindow: Bool
+        if let old = resetsAt, let new = limit.resetsAt {
+            sameWindow = abs(new.timeIntervalSince(old)) < 600
+        } else {
+            sameWindow = resetsAt == limit.resetsAt
+        }
+        let before = sameWindow ? level : 0
+        return (AlertState(level: max(before, reached), resetsAt: limit.resetsAt), reached > before)
+    }
+}
+
+/// Posts to Notification Center. Needs the app bundle: macOS refuses notifications
+/// from a bare executable.
+final class Alerts: NSObject, UNUserNotificationCenterDelegate {
+    private let center = UNUserNotificationCenter.current()
+
+    func start() {
+        center.delegate = self
+        center.requestAuthorization(options: [.alert, .sound]) { ok, err in
+            if !ok { logError("notifications not allowed\(err.map { ": \($0.localizedDescription)" } ?? "")") }
+        }
+    }
+
+    func check(_ key: String, _ name: String, _ limit: Limit?) {
+        guard let limit else { return }
+        let defaults = UserDefaults.standard
+        let old = defaults.data(forKey: key).flatMap { try? JSONDecoder().decode(AlertState.self, from: $0) }
+            ?? AlertState(level: 0, resetsAt: nil)
+        let (new, alert) = old.next(limit)
+        let save = { if new != old { defaults.set(try? JSONEncoder().encode(new), forKey: key) } }
+        guard alert else { return save() }
+        let note = UNMutableNotificationContent()
+        note.title = "Claude \(name) usage at \(Int(limit.percent.rounded(.down)))%"
+        if let r = limit.resetsAt { note.body = "Resets \(resetText(r))" }
+        note.sound = .default
+        center.add(UNNotificationRequest(identifier: key, content: note, trigger: nil)) { err in
+            // Unsaved on failure, so the next refresh tries again.
+            if let err { logError("notification failed: \(err.localizedDescription)") } else { save() }
+        }
+    }
+
+    /// Show the banner even while the menu is open.
+    func userNotificationCenter(_ c: UNUserNotificationCenter, willPresent n: UNNotification,
+                                withCompletionHandler done: @escaping (UNNotificationPresentationOptions) -> Void) {
+        done([.banner, .list, .sound])
+    }
+}
+
+func resetText(_ r: Date) -> String {
+    Calendar.current.isDateInToday(r)
+        ? r.formatted(date: .omitted, time: .shortened)
+        : r.formatted(.dateTime.weekday(.abbreviated).hour().minute())
+}
+
+func logError(_ s: String) {
+    FileHandle.standardError.write(Data("usage-ring: \(s)\n".utf8))
+}
+
 // ---- menu bar -----------------------------------------------------------------
 
 final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
@@ -144,6 +219,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let fiveLine = NSMenuItem(title: "5-hour: …", action: nil, keyEquivalent: "")
     private let weekLine = NSMenuItem(title: "Weekly: …", action: nil, keyEquivalent: "")
     private let statusLine = NSMenuItem(title: "", action: nil, keyEquivalent: "")
+    private let alerts = Alerts()
     private var watcher: Watcher?
     private var resetTimer: Timer?
     private var lastFetch = Date.distantPast
@@ -167,6 +243,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         for i in menu.items where i.action != nil { i.target = self }
         menu.delegate = self
         item.menu = menu
+        alerts.start()
 
         let projects = FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent(".claude/projects").path
@@ -214,10 +291,12 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
             item.button?.toolTip = "Claude: 5-hour \(pct(u.fiveHour)) · weekly \(pct(u.sevenDay))"
             statusLine.title = "Updated " + Date().formatted(date: .omitted, time: .shortened)
             scheduleReset(u)
+            alerts.check("alert.fiveHour", "5-hour", u.fiveHour)
+            alerts.check("alert.sevenDay", "weekly", u.sevenDay)
         case .failure(let e):
             // Keep the last good rings; a failed refresh says so in the menu.
             statusLine.title = e.text
-            FileHandle.standardError.write(Data("usage-ring: \(e.text)\n".utf8))
+            logError(e.text)
         }
     }
 
@@ -237,10 +316,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func line(_ name: String, _ l: Limit?) -> String {
         guard let l else { return "\(name): no data" }
         guard let r = l.resetsAt else { return "\(name): \(pct(l))" }
-        let when = Calendar.current.isDateInToday(r)
-            ? r.formatted(date: .omitted, time: .shortened)
-            : r.formatted(.dateTime.weekday(.abbreviated).hour().minute())
-        return "\(name): \(pct(l)) · resets \(when)"
+        return "\(name): \(pct(l)) · resets \(resetText(r))"
     }
 }
 
